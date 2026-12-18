@@ -28,7 +28,7 @@ jobs:
           source_pin=4f34d5e97e73954e26c9d8a048550d7b54b5060c
           git fetch --depth=1 origin "$source_pin"
           git diff --exit-code "$source_pin" HEAD -- app prover contracts LICENSE
-          printf 'run=%s\ncommit=%s\nupstream=%s\nfixture=%s\nmode=local-only; no onchain submission\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$source_pin" "$TX" > evidence/scope.txt
+          printf 'run=%s\ncommit=%s\nupstream=%s\nfixture=%s\nmode=local-only; SDK parameter I/O overlay; no onchain submission\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$source_pin" "$TX" > evidence/scope.txt
           grep -E '^MemTotal:' /proc/meminfo > evidence/memory-before.txt
           nproc >> evidence/memory-before.txt
           sha256sum app/package-lock.json prover/go.mod prover/go.sum prover/circuits/circuit.go > evidence/inputs.sha256
@@ -41,12 +41,43 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: app/package-lock.json
-      - name: Build the unmodified official sample
+      - name: Build official circuit with streamed parameter I/O
         timeout-minutes: 3
         shell: bash
         run: |
           set -euo pipefail
-          /usr/bin/time -v -o evidence/go-build.time timeout --kill-after=5s 150s bash -c 'cd prover && go build -mod=readonly -o "$RUNNER_TEMP/brevis-prover" ./cmd' 2>&1 | tee evidence/go-build.log
+          (
+            cd prover
+            timeout 25s go mod download github.com/brevis-network/brevis-sdk
+            mod="$(go list -mod=readonly -m -f '{{.Dir}}' github.com/brevis-network/brevis-sdk)"
+            test -n "$mod"
+            python3 - "$mod/sdk/srs/srs.go" "$RUNNER_TEMP" <<'PY'
+          import json, pathlib, sys
+          source, dest = map(pathlib.Path, sys.argv[1:])
+          original = source.read_text()
+          # Runtime-only I/O overlay: same official URL, checksum, point decoding,
+          # circuit, trusted setup, library versions and proving system.
+          old = """\tbuf := bytes.NewBuffer([]byte{})
+          \tbuf.ReadFrom(f)
+
+          \tmd5Original := md5.Sum(buf.Bytes())
+          \tif hexutil.Encode(md5Original[:])"""
+          new = """\thash := md5.New()
+          \tif _, err := io.Copy(hash, f); err != nil {
+          \t\treturn err
+          \t}
+          \tif hexutil.Encode(hash.Sum(nil))"""
+          download = 'exec.Command("curl", "-O", filePath, url)'
+          assert original.count(old) == 1 and original.count(download) == 1
+          patched = original.replace(old, new).replace('\t"bytes"\n', '')
+          patched = patched.replace(download, 'exec.Command("curl", "--fail", "--silent", "--show-error", "--max-time", "110", "-o", filePath, url)')
+          replacement = dest / 'brevis-srs-stream.go'
+          replacement.write_text(patched)
+          (dest / 'brevis-overlay.json').write_text(json.dumps({"Replace":{str(source):str(replacement)}}))
+          PY
+            sha256sum "$mod/sdk/srs/srs.go" "$RUNNER_TEMP/brevis-srs-stream.go" > ../evidence/srs-io-overlay.sha256
+          )
+          /usr/bin/time -v -o evidence/go-build.time timeout --kill-after=5s 150s bash -c 'cd prover && go build -mod=readonly -overlay "$RUNNER_TEMP/brevis-overlay.json" -o "$RUNNER_TEMP/brevis-prover" ./cmd' 2>&1 | tee evidence/go-build.log
           /usr/bin/time -v -o evidence/npm-ci.time timeout --kill-after=5s 30s npm ci --prefix app --ignore-scripts --no-audit --no-fund 2>&1 | tee evidence/npm-ci.log
           git diff --exit-code -- app/package-lock.json prover/go.mod prover/go.sum prover/circuits/circuit.go
       - name: Restore exact circuit setup keys
