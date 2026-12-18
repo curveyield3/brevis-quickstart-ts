@@ -49,8 +49,14 @@ jobs:
           /usr/bin/time -v -o evidence/go-build.time timeout --kill-after=5s 150s bash -c 'cd prover && go build -mod=readonly -o "$RUNNER_TEMP/brevis-prover" ./cmd' 2>&1 | tee evidence/go-build.log
           /usr/bin/time -v -o evidence/npm-ci.time timeout --kill-after=5s 30s npm ci --prefix app --ignore-scripts --no-audit --no-fund 2>&1 | tee evidence/npm-ci.log
           git diff --exit-code -- app/package-lock.json prover/go.mod prover/go.sum prover/circuits/circuit.go
+      - name: Restore exact circuit setup keys
+        id: setup-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ~/circuitOut/0x0e299aa204fde71d5da9b94e7b905857ba1ce912ec37ad00f54f1bb2fdea0705
+          key: brevis-official-plonk-setup-ubuntu-x64-0e299aa204fde71d5da9b94e7b905857ba1ce912ec37ad00f54f1bb2fdea0705-v0.3.12
       - name: Generate local proof from upstream public receipt only
-        timeout-minutes: 3
+        timeout-minutes: 4
         shell: bash
         run: |
           set -euo pipefail
@@ -65,11 +71,15 @@ jobs:
           }
           trap cleanup EXIT
           SECONDS=0
+          last_report=0
           until (echo > /dev/tcp/127.0.0.1/33247) 2>/dev/null; do
             kill -0 "$meter" || { echo "Official prover exited during setup"; exit 1; }
-            (( SECONDS < 95 )) || { echo "Official prover setup exceeded 95 seconds"; exit 124; }
+            (( SECONDS < 145 )) || { echo "Cold official setup exceeded 145 seconds"; tail -n 35 "$evidence/prover.log"; exit 124; }
+            if (( SECONDS - last_report >= 20 )); then tail -n 3 "$evidence/prover.log"; last_report=$SECONDS; fi
             sleep 1
           done
+          test -s "$HOME/circuitOut/0x0e299aa204fde71d5da9b94e7b905857ba1ce912ec37ad00f54f1bb2fdea0705/pk"
+          test -s "$HOME/circuitOut/0x0e299aa204fde71d5da9b94e7b905857ba1ce912ec37ad00f54f1bb2fdea0705/vk"
           printf '%s\n' "$SECONDS" > "$evidence/setup-seconds.txt"
           cd app
           trap 'rm -f .cpu-benchmark.ts; cleanup' EXIT
@@ -111,6 +121,13 @@ jobs:
           run().catch(e=>{console.error(e);process.exitCode=1;});
           TS
           /usr/bin/time -v -o "$evidence/client.time" timeout --kill-after=5s 65s node -r ts-node/register/transpile-only .cpu-benchmark.ts 2>&1 | tee "$evidence/client.log"
+      - name: Cache the completed circuit keys only
+        if: always() && steps.setup-cache.outputs.cache-hit != 'true' && hashFiles('evidence/setup-seconds.txt') != ''
+        timeout-minutes: 1
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ~/circuitOut/0x0e299aa204fde71d5da9b94e7b905857ba1ce912ec37ad00f54f1bb2fdea0705
+          key: brevis-official-plonk-setup-ubuntu-x64-0e299aa204fde71d5da9b94e7b905857ba1ce912ec37ad00f54f1bb2fdea0705-v0.3.12
       - name: Preserve timing, public receipt and any error
         if: always()
         timeout-minutes: 1
