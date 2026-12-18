@@ -1,0 +1,122 @@
+name: Official Brevis CPU prover benchmark
+on:
+  push:
+    branches: [bench/official-cpu-prover]
+    paths: ['.github/workflows/cpu-prover-benchmark.yml']
+permissions:
+  contents: read
+concurrency:
+  group: official-cpu-prover
+  cancel-in-progress: false
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      TX: '0x8a7fc50330533cd0adbf71e1cfb51b1b6bbe2170b4ce65c02678cf08c8b17737'
+      GOMAXPROCS: '2'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Bind public upstream sample and resource evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          source_pin=4f34d5e97e73954e26c9d8a048550d7b54b5060c
+          git fetch --depth=1 origin "$source_pin"
+          git diff --exit-code "$source_pin" HEAD -- app prover contracts LICENSE
+          printf 'run=%s\ncommit=%s\nupstream=%s\nfixture=%s\nmode=local-only; no onchain submission\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$source_pin" "$TX" > evidence/scope.txt
+          grep -E '^MemTotal:' /proc/meminfo > evidence/memory-before.txt
+          nproc >> evidence/memory-before.txt
+          sha256sum app/package-lock.json prover/go.mod prover/go.sum prover/circuits/circuit.go > evidence/inputs.sha256
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.6'
+          cache-dependency-path: prover/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Build the unmodified official sample
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/time -v -o evidence/go-build.time timeout --kill-after=5s 150s bash -c 'cd prover && go build -mod=readonly -o "$RUNNER_TEMP/brevis-prover" ./cmd' 2>&1 | tee evidence/go-build.log
+          /usr/bin/time -v -o evidence/npm-ci.time timeout --kill-after=5s 30s npm ci --prefix app --ignore-scripts --no-audit --no-fund 2>&1 | tee evidence/npm-ci.log
+          git diff --exit-code -- app/package-lock.json prover/go.mod prover/go.sum prover/circuits/circuit.go
+      - name: Generate local proof from upstream public receipt only
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$GITHUB_WORKSPACE/evidence"
+          export EVIDENCE="$evidence"
+          /usr/bin/time -v -o "$evidence/prover.time" "$RUNNER_TEMP/brevis-prover" > "$evidence/prover.log" 2>&1 &
+          meter=$!
+          cleanup() {
+            prover_pid="$(pgrep -P "$meter" -x brevis-prover || true)"
+            if [ -n "$prover_pid" ]; then kill "$prover_pid" 2>/dev/null || true; fi
+            wait "$meter" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          SECONDS=0
+          until (echo > /dev/tcp/127.0.0.1/33247) 2>/dev/null; do
+            kill -0 "$meter" || { echo "Official prover exited during setup"; exit 1; }
+            (( SECONDS < 95 )) || { echo "Official prover setup exceeded 95 seconds"; exit 124; }
+            sleep 1
+          done
+          printf '%s\n' "$SECONDS" > "$evidence/setup-seconds.txt"
+          cd app
+          trap 'rm -f .cpu-benchmark.ts; cleanup' EXIT
+          cat > .cpu-benchmark.ts <<'TS'
+          import { Field, ProofRequest, Prover, ReceiptData } from 'brevis-sdk-typescript';
+          import { ethers } from 'ethers';
+          import { writeFileSync } from 'fs';
+          import { createHash } from 'crypto';
+          async function run() {
+            const tx = process.env.TX!;
+            const dest = process.env.EVIDENCE!;
+            const save = (name: string, data: unknown) => writeFileSync(dest + '/' + name, JSON.stringify(data, null, 2));
+            const eth = new ethers.providers.StaticJsonRpcProvider('https://ethereum-rpc.publicnode.com', 1);
+            const receipt = await eth.getTransactionReceipt(tx);
+            const log = receipt?.logs[0];
+            if (!log || receipt.status !== 1 ||
+                log.address.toLowerCase() !== '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' ||
+                log.topics[0] !== ethers.utils.id('Transfer(address,address,uint256)') ||
+                ethers.BigNumber.from(log.data).lt('500000000')) throw new Error('Upstream USDC receipt fixture does not qualify');
+            const expected = ethers.utils.solidityPack(['uint64','address','bytes32'],
+              [receipt.blockNumber, ethers.utils.getAddress('0x' + log.topics[1].slice(-40)), log.data]);
+            save('expected-public-receipt.json', {tx, block:receipt.blockNumber, blockHash:receipt.blockHash,
+              logAddress:log.address, topics:log.topics, rawAmount:ethers.BigNumber.from(log.data).toString(), expectedAppOutput:expected});
+            const req = new ProofRequest();
+            req.addReceipt(new ReceiptData({tx_hash:tx, fields:[
+              new Field({log_pos:0,is_topic:true,field_index:1}),
+              new Field({log_pos:0,is_topic:false,field_index:0}),
+            ]}));
+            const start = process.hrtime.bigint();
+            const res = await new Prover('127.0.0.1:33247').prove(req);
+            const seconds = Number(process.hrtime.bigint() - start) / 1e9;
+            const raw = typeof res.proof === 'string' ? res.proof : '';
+            const proofBytes = /^[0-9a-f]+$/i.test(raw.replace(/^0x/, '')) ? raw.replace(/^0x/, '').length / 2 : 0;
+            save('proof-result.json', { hasError:res.has_err, sdkError:res.err || null, seconds, proofBytes, proofSha256:raw ? createHash('sha256').update(raw).digest('hex') : null,
+              onchainSubmission:false, independentlyVerifiedProof:false, coversCompleteWindow:false });
+            if (res.has_err || !proofBytes) throw new Error('Official local prover did not return a proof; see artifact');
+            console.log('Official local prover returned', proofBytes, 'proof bytes in', seconds.toFixed(3), 'seconds');
+          }
+          run().catch(e=>{console.error(e);process.exitCode=1;});
+          TS
+          /usr/bin/time -v -o "$evidence/client.time" timeout --kill-after=5s 65s node -r ts-node/register/transpile-only .cpu-benchmark.ts 2>&1 | tee "$evidence/client.log"
+      - name: Preserve timing, public receipt and any error
+        if: always()
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-brevis-cpu-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
